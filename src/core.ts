@@ -79,6 +79,10 @@ export interface RunResult {
   hotMount?: string
   /** 是否需要重启服务（bundle 插件安装/卸载后）。 */
   hotMountRestart?: boolean
+  /** 失败原因分类（网页展示用）。 */
+  failReason?: FailReason
+  /** 失败原因的用户可读建议。 */
+  failHint?: string
 }
 
 export interface CoreConfig {
@@ -444,6 +448,7 @@ async function verifyInstalledAndRollback(key: string, name: string, profile: st
       const hm = await hotMountBundle(depKey, profile)
       hotMount = hm.note
       hotMountRestart = hm.restart ?? false
+      if (hotMountRestart) markPendingRestart(depKey)
     } catch { /* 热挂载失败不影响安装结果 */ }
     return { code: 0, output, hotMount, hotMountRestart }
   }
@@ -557,7 +562,7 @@ export async function installPluginSmart(source: string, cfg: CoreConfig, profil
       return { ...verified }
     }
     finishProgress(false, '安装失败')
-    return res
+    return { ...res, failReason: classifyFailReason(res.output, false, true), failHint: failReasonHint(classifyFailReason(res.output, false, true)) }
   }
   setProgressStage('检查 npm 源…', s)
   const npmName = await npmPackageExists(s)
@@ -574,7 +579,8 @@ export async function installPluginSmart(source: string, cfg: CoreConfig, profil
   }
   if (!full || full === s) {
     finishProgress(false, 'npm 未找到，且无可用 GitHub 回退源')
-    return { code: -1, output: `${npmName && npmOut ? 'npm 安装失败' : `npm 上不存在 ${s}`}，且目录中无对应 GitHub 仓库，无法安装。${npmOut ? `\n${npmOut.output.slice(-500)}` : ''}` }
+    const reason: FailReason = npmName && npmOut ? 'npm-install-failed' : 'npm-not-found'
+    return { code: -1, failReason: reason, failHint: failReasonHint(reason), output: `${npmName && npmOut ? 'npm 安装失败' : `npm 上不存在 ${s}`}，且目录中无对应 GitHub 仓库，无法安装。${npmOut ? `\n${npmOut.output.slice(-500)}` : ''}` }
   }
   const gitSource = `github:${full}`
   setProgressStage(`npm 未找到，正在回退 GitHub 源（${full}）${mirrorSuffix}…`, s)
@@ -611,8 +617,18 @@ export async function installPluginSmart(source: string, cfg: CoreConfig, profil
     }
   }
   const prepareFailed = /ERR_PNPM_PREPARE_PACKAGE|prepare\s*Failed|Failed to prepare/i.test(second.output)
+  const reason = classifyFailReason(
+    `${npmOut?.output ?? ''}\n${second.output}`,
+    Boolean(npmName),
+    true,
+  )
   finishProgress(false, '安装失败')
-  return { code: -1, output: `${npmName && npmOut ? `npm 安装失败：${npmOut.output.slice(-800)}` : `npm 上不存在 ${s}`}\n---\n[GitHub 回退失败]\n${second.output}${prepareFailed ? '\n\n提示：该仓库需要源码构建（prepare），但构建脚本在上游仓库即失败（常见为 tsdown/unrun 依赖缺失）。可先确认 npm 上是否有同名小写包，或联系插件作者修复构建。' : ''}` }
+  return {
+    code: -1,
+    failReason: reason,
+    failHint: failReasonHint(reason),
+    output: `${npmName && npmOut ? `npm 安装失败：${npmOut.output.slice(-800)}` : `npm 上不存在 ${s}`}\n---\n[GitHub 回退失败]\n${second.output}${prepareFailed ? '\n\n提示：该仓库需要源码构建（prepare），构建脚本在上游仓库即失败（常见为 tsdown/unrun 依赖缺失）。可先确认 npm 上是否有同名小写包，或联系插件作者修复构建。' : ''}`,
+  }
 }
 
 /** 运行 dsh CLI（通过 npx），返回退出码与合并输出。env 覆盖环境（镜像 git 配置注入）。 */
@@ -706,7 +722,8 @@ export async function uninstallPlugin(id: string, profile = 'web', env?: NodeJS.
   } catch { /* 清理失败不影响主结果 */ }
   finishProgress(res.code === 0, res.code === 0 ? '卸载完成' : '卸载失败（package.json 已尽力清理）')
   if (res.code === 0 && wasBundle) {
-    return { ...res, hotMountRestart: true, hotMount: 'bundle 插件：将自动重启服务加载' }
+    markPendingRestart(rawId)
+    return { ...res, hotMountRestart: true, hotMount: 'bundle 插件：重启后完全卸载' }
   }
   return res
 }
@@ -814,8 +831,7 @@ export async function buildCatalogView(cfg: CoreConfig): Promise<CatalogView> {
     .map((p): EnrichedPlugin => {
     const curated = DESC_MAP.get(p.name)
     return {
-      ...p,
-      descZh: curated?.description?.zh,
+      ...p,      descZh: curated?.description?.zh,
       curatedCategory: curated?.category ? CURATED_CATEGORIES[curated.category] : undefined,
     }
   })
@@ -867,7 +883,7 @@ export async function hotMountBundle(depKey: string, profile: string): Promise<{
     // bundle 插件由 bundle 层在启动时统一挂载；热挂载 insert 行会与 bundle 层重复，
     // 且客户端 manifest 在启动时扫描——需要重启服务才能完整加载（含 UI）。
     if (pkg.dsh?.bundle) {
-      return { ok: true, note: 'bundle 插件：将自动重启服务加载', restart: true }
+      return { ok: true, note: 'bundle 插件：需要重启服务加载', restart: true }
     }
     let patch = ''
     try {
@@ -920,4 +936,57 @@ export function serial<T>(fn: () => Promise<T>): Promise<T> {
   const next = queue.then(fn, fn)
   queue = next.catch(() => undefined)
   return next
+}
+
+//#region 待重启清单（bundle 插件安装/卸载后需要重启才能完整生效）
+const pendingRestart = new Set<string>()
+
+export function markPendingRestart(id: string): void {
+  pendingRestart.add(id)
+}
+
+export function getPendingRestart(): string[] {
+  return [...pendingRestart]
+}
+
+export function clearPendingRestart(): void {
+  pendingRestart.clear()
+}
+//#endregion
+
+/** 安装失败原因分类（网页展示用）。 */
+export type FailReason =
+  | 'blocked'
+  | 'npm-not-found'
+  | 'npm-install-failed'
+  | 'github-network'
+  | 'github-prepare-failed'
+  | 'github-install-failed'
+  | 'verify-failed'
+  | 'unknown'
+
+/** 从 pnpm/git 输出中推断失败原因。 */
+export function classifyFailReason(output: string, npmTried: boolean, githubTried: boolean): FailReason {
+  if (/ERR_PNPM_PREPARE_PACKAGE|prepare\s*Failed|Failed to prepare/i.test(output)) return 'github-prepare-failed'
+  if (/git ls-remote|fatal:|Unable to access|Could not connect|Connection (refused|reset|timed out)|Failed to connect|ETIMEDOUT|ECONNREFUSED|ENOTFOUND/i.test(output)) return 'github-network'
+  if (/ERR_PNPM_FETCH_404|not in the npm registry|404 - Not Found/i.test(output) && !githubTried) return 'npm-not-found'
+  if (npmTried && !githubTried && /ERR_PNPM_FETCH_404|not in the npm registry/.test(output)) return 'npm-not-found'
+  if (npmTried) return 'npm-install-failed'
+  if (githubTried) return 'github-install-failed'
+  if (/安装产物校验失败/.test(output)) return 'verify-failed'
+  return 'unknown'
+}
+
+/** 失败原因 → 用户可读的建议。 */
+export function failReasonHint(reason: FailReason): string {
+  switch (reason) {
+    case 'blocked': return '该插件与 Web 环境不兼容，已安全拦截'
+    case 'npm-not-found': return 'npm 上不存在该包名，已尝试 GitHub 源但仍失败'
+    case 'npm-install-failed': return 'npm 安装失败，可检查网络后重试，或换 GitHub 源'
+    case 'github-network': return 'GitHub 网络连接失败（镜像也不可用），请稍后重试或检查网络'
+    case 'github-prepare-failed': return 'GitHub 源码安装时构建脚本失败（上游仓库问题），可尝试安装 npm 版本或联系作者'
+    case 'github-install-failed': return 'GitHub 源安装失败，可稍后重试'
+    case 'verify-failed': return '安装产物校验失败，已自动回滚'
+    default: return '未知错误，可查看日志或重试'
+  }
 }

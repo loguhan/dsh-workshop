@@ -12,13 +12,15 @@ export interface WorkshopApi {
     installed: string[]
     installedOther?: string[]
     categories: Array<{ label: string; count: number }>
+    pendingRestart?: string[]
   }>
-  install(source: string): Promise<{ ok: boolean; output: string; fallback?: boolean; usedSource?: string | null; hotMount?: string | null; restarting?: boolean }>
-  uninstall(id: string): Promise<{ ok: boolean; output: string; restarting?: boolean; hotMount?: string | null }>
+  install(source: string): Promise<{ ok: boolean; output: string; fallback?: boolean; usedSource?: string | null; hotMount?: string | null; restarting?: boolean; failReason?: string | null; failHint?: string | null }>
+  uninstall(id: string): Promise<{ ok: boolean; output: string; restarting?: boolean; hotMount?: string | null; failReason?: string | null; failHint?: string | null }>
   refresh(): Promise<{ ok: boolean; total?: number }>
   progress(): Promise<{ active: boolean; source: string; stage: string; lines: string[]; ok: boolean }>
   mirror(): Promise<{ name: string; base: string; latencyMs: number | null; ok: boolean }>
   retestMirrors(): Promise<{ ok: boolean; chosen: { name: string; latencyMs: number | null } }>
+  restart(): Promise<{ ok: boolean; restarting?: boolean }>
 }
 
 interface MirrorInfo {
@@ -69,6 +71,7 @@ interface Catalog {
   installed: string[]
   installedOther?: string[]
   categories: Array<{ label: string; count: number }>
+  pendingRestart?: string[]
 }
 
 interface Toast {
@@ -324,6 +327,14 @@ const CSS = `
 @keyframes dsw2spin { to { transform: rotate(360deg); } }
 .dsw2-foot { font-size: 11.5px; color: var(--dsw2-muted); }
 .dsw2-panel-other { display: flex; flex-direction: column; gap: 0; margin-top: 4px; }
+.dsw2-restart-banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 10px 14px;
+  background: linear-gradient(135deg, var(--dsw2-panel3), var(--dsw2-panel));
+  border: 1px solid var(--dsw2-accent); border-radius: 10px;
+  font-size: 13px; color: var(--dsw2-text);
+}
+.dsw2-restart-banner .tip { flex: 1; min-width: 200px; }
 .dsw2-progress {
   position: sticky; bottom: 0;
   display: flex; flex-direction: column; gap: 6px;
@@ -509,18 +520,17 @@ export function WorkshopTab(props: WorkshopApi): JSX.Element {
     try {
       const r = await api.install(source ?? plugin.name)
       if (r.ok) {
-        if (r.restarting) {
-          pushToast('ok', `已安装 ${plugin.name}\n服务自动重启中（约 10 秒），页面将自动刷新…`)
-          setTimeout(() => window.location.reload(), 10000)
-          return
+        if (r.hotMount && r.hotMount.includes('重启')) {
+          pushToast('ok', `已安装 ${plugin.name}\n顶部横幅可一键重启使其生效（也可稍后再重启）`)
+        } else {
+          pushToast('ok', r.fallback
+            ? `已安装 ${plugin.name}\n自动回退 GitHub 源：${r.usedSource}\n${r.hotMount ?? ''}`
+            : `已安装 ${plugin.name}\n${r.hotMount ?? ''}`)
         }
-        pushToast('ok', r.fallback
-          ? `已安装 ${plugin.name}\n自动回退 GitHub 源：${r.usedSource}\n${r.hotMount ?? '重启 dsh web 后生效'}`
-          : `已安装 ${plugin.name}\n${r.hotMount ?? '重启 dsh web 后生效'}`)
         await load()
       } else {
-        const tail = r.output.slice(-260)
-        pushToast('err', `安装失败：${tail}\n提示：该插件可能未发布 npm，试试「从 GitHub 安装」`)
+        const tail = r.output.slice(-220)
+        pushToast('err', `安装失败（${r.failReason ?? 'unknown'}）：${r.failHint ?? tail}\n${tail}`)
       }
     } catch (e) {
       pushToast('err', `安装出错：${String(e)}`)
@@ -534,11 +544,6 @@ export function WorkshopTab(props: WorkshopApi): JSX.Element {
     try {
       const r = await api.uninstall(plugin.name)
       if (r.ok) {
-        if (r.restarting) {
-          pushToast('ok', `已卸载 ${plugin.name}\n服务自动重启中（约 10 秒），页面将自动刷新…`)
-          setTimeout(() => window.location.reload(), 10000)
-          return
-        }
         pushToast('ok', `已卸载 ${plugin.name}\n${r.hotMount ?? '重启 dsh web 后完全生效'}`)
         await load()
       } else {
@@ -550,6 +555,21 @@ export function WorkshopTab(props: WorkshopApi): JSX.Element {
       setBusy(null)
     }
   }
+
+  /** 手动重启服务（用户选择）。 */
+  const doRestart = useCallback(async () => {
+    pushToast('info', '正在重启服务（约 10 秒），页面将自动刷新…')
+    try {
+      const r = await api.restart()
+      if (r.ok && r.restarting) {
+        setTimeout(() => window.location.reload(), 10000)
+      } else {
+        pushToast('err', '重启请求失败')
+      }
+    } catch (e) {
+      pushToast('err', `重启出错：${String(e)}`)
+    }
+  }, [api, pushToast])
 
   if (loading && !cat) {
     return (
@@ -634,6 +654,15 @@ export function WorkshopTab(props: WorkshopApi): JSX.Element {
       </div>
 
       <div className="dsw2-body">
+        {((cat.pendingRestart?.length ?? 0) > 0) && (
+          <div className="dsw2-restart-banner" style={{ gridColumn: '1 / -1' }}>
+            <span className="tip">
+              ⚠ {cat.pendingRestart?.length ?? 0} 个插件（{cat.pendingRestart?.join(', ') ?? ''}）已安装/卸载，需要重启服务才能完整生效。
+            </span>
+            <button className="dsw2-btn" onClick={() => void doRestart()}>立即重启</button>
+            <button className="dsw2-btn ghost small" onClick={() => void load()}>稍后</button>
+          </div>
+        )}
         <div className="dsw2-rail">
           <button
             className={`dsw2-rail-item ${view === 'all' && category === '全部' ? 'active' : ''}`}
@@ -871,6 +900,11 @@ function buildApi(): WorkshopApi {
       })
       const body = await res.json().catch(() => ({ ok: false, output: `HTTP ${res.status}` }))
       return { ok: !!body.ok, output: String(body.output ?? body.error ?? ''), restarting: !!body.restarting, hotMount: body.hotMount ?? null }
+    },
+    restart: async () => {
+      const res = await fetch('/dsh-workshop/restart', { method: 'POST' })
+      const body = await res.json().catch(() => ({ ok: false }))
+      return { ok: !!body.ok, restarting: !!body.restarting }
     },
     refresh: async () => {
       const res = await fetch('/dsh-workshop/refresh', { method: 'POST' })

@@ -17,6 +17,7 @@ import {
   clearCatalogCache,
   clearMirrorCache,
   currentMirror,
+  getPendingRestart,
   getProgress,
   installPluginSmart,
   resetProgress,
@@ -149,7 +150,8 @@ export function apply(ctx: Context, config: Config): void {
 
   route('GET', '/dsh-workshop/catalog', async (_req, res) => {
     try {
-      send(res, 200, await buildCatalogView(cfg))
+      const view = await buildCatalogView(cfg)
+      send(res, 200, { ...view, pendingRestart: getPendingRestart() })
     } catch (e) {
       send(res, 500, { error: String(e) })
     }
@@ -189,8 +191,6 @@ export function apply(ctx: Context, config: Config): void {
       if (!source) { send(res, 400, { error: '缺少 source' }); return }
       resetProgress()
       const result = await serial(() => installPluginSmart(source, cfg, profile))
-      const needsRestart = result.code === 0 && result.hotMountRestart
-      if (needsRestart) scheduleRestart()
       send(res, 200, {
         ok: result.code === 0,
         code: result.code,
@@ -198,7 +198,9 @@ export function apply(ctx: Context, config: Config): void {
         fallback: result.fallback ?? false,
         usedSource: result.usedSource ?? null,
         hotMount: result.hotMount ?? null,
-        restarting: needsRestart,
+        restarting: false,
+        failReason: result.failReason ?? null,
+        failHint: result.failHint ?? null,
       })
     } catch (e) {
       send(res, 500, { error: String(e) })
@@ -212,9 +214,7 @@ export function apply(ctx: Context, config: Config): void {
       if (!id) { send(res, 400, { error: '缺少 id' }); return }
       resetProgress()
       const result = await serial(() => uninstallPlugin(id, profile))
-      const needsRestart = result.code === 0 && result.hotMountRestart
-      if (needsRestart) scheduleRestart()
-      send(res, 200, { ok: result.code === 0, code: result.code, output: result.output.slice(-4000), restarting: needsRestart })
+      send(res, 200, { ok: result.code === 0, code: result.code, output: result.output.slice(-4000), restarting: false, failReason: result.failReason ?? null, failHint: result.failHint ?? null })
     } catch (e) {
       send(res, 500, { error: String(e) })
     }
@@ -228,6 +228,12 @@ export function apply(ctx: Context, config: Config): void {
     } catch (e) {
       send(res, 500, { error: String(e) })
     }
+  })
+
+  /** 手动重启服务（用户确认后触发；bundle 插件安装/卸载后需要）。 */
+  guardedRoute('POST', '/dsh-workshop/restart', async (_req, res) => {
+    scheduleRestart()
+    send(res, 200, { ok: true, restarting: true })
   })
 }
 
