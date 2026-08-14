@@ -441,7 +441,7 @@ async function fixBlockedBuilds(key: string, profile: string, installArgs: strin
       if (!/allowBuilds/.test(ws)) {
         ws += `\nallowBuilds:\n  '${key}': true\n`
       } else if (!ws.includes(key)) {
-        ws = ws.replace(/(allowBuilds:\s*)/, `$1\n  '${key}': true`)
+        ws = ws.replace(/allowBuilds:/, `allowBuilds:\n  '${key}': true`)
       }
       await writeFile(wsPath, ws, 'utf8')
       return await installPlugin(installArgs[installArgs.length - 1], profile, env)
