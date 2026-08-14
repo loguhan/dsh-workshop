@@ -1,0 +1,18 @@
+# dsh-workshop bundle patch：插入两行 host 半。
+#   dsh-workshop         host 工具半（main；依赖 tools，任何 profile 可用）
+#   dsh-workshop-web     web API 半（./web；依赖 webServer，仅 web profile 激活）
+# 浏览器半（设置页创意工坊标签）由官方 client-modules 扫描 package.json 的
+# dsh.client 声明后自动供给（exports["./client"] → /plugins/dsh-workshop/client.js）。
+
+- insert:
+    - id: dsh-workshop
+      name: dsh-workshop
+      config:
+        dataUrl: https://cdn.jsdelivr.net/gh/zp-home/dsh-recommend@main/data/registry.json
+        backupUrl: https://raw.githubusercontent.com/zp-home/dsh-recommend/main/data/registry.json
+        cachePath: !!js dshHomePath('dsh-workshop/registry.json')
+
+    - id: dsh-workshop-web
+      name: 'dsh-workshop/web'
+      config:
+        cachePath: !!js dshHomePath('dsh-workshop/registry.json')
