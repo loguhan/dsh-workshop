@@ -75,6 +75,10 @@ export interface InstalledEntry {
 export interface RunResult {
   code: number
   output: string
+  /** 热挂载说明（安装成功后尝试免重启加载）。 */
+  hotMount?: string
+  /** 是否需要重启服务（bundle 插件安装/卸载后）。 */
+  hotMountRestart?: boolean
 }
 
 export interface CoreConfig {
@@ -181,6 +185,13 @@ export async function fetchCatalog(cfg: CoreConfig): Promise<RegistryDoc> {
   throw new Error(`插件目录下载失败: ${String(lastErr)}`)
 }
 
+/** 官方核心包（非插件，已含于 base/web-app 层），不在已安装列表中展示。 */
+const CORE_PACKAGES = new Set([
+  '@deepseek-ai/dsh',
+  '@deepseek-ai/dsh-base',
+  '@deepseek-ai/dsh-web-app',
+])
+
 /** 读取 profile 已安装插件（package.json 依赖 + patch insert 行）。 */
 export async function readInstalled(profile = 'web'): Promise<InstalledEntry[]> {
   const dir = profileDir(profile)
@@ -192,8 +203,7 @@ export async function readInstalled(profile = 'web'): Promise<InstalledEntry[]> 
     }
     const bundles = new Set(pkg.dsh?.profile?.bundles ?? [])
     for (const name of Object.keys(pkg.dependencies ?? {})) {
-      if (name === '@deepseek-ai/dsh') continue
-      if (name.startsWith('@deepseek-ai/')) continue
+      if (CORE_PACKAGES.has(name)) continue
       out.push({ id: name, kind: bundles.has(name) ? 'bundle' : 'insert' })
     }
   } catch { /* profile 未初始化 */ }
@@ -338,9 +348,10 @@ export async function mirrorEnvFor(repo: string): Promise<{ env?: NodeJS.Process
 }
 //#endregion
 
-/** 与 web profile 冲突的已知插件（TUI / 独立发行版，会覆盖核心 agent 配置）。 */
+/** 与 web profile 冲突的已知插件（TUI / 独立发行版 / 依赖 web 不存在的服务）。 */
 const WEB_PROFILE_BLOCKLIST = new Set([
   'dsh-cc-tui', 'dsh-TUI', 'dsh-tianshu-tui', 'deepseek-harness-tui', 'oh-dsh', 'dsh-cc',
+  'dsh-vision-toolkit',
 ])
 
 /** DSH 本体 / 官方核心仓库：不是可安装的插件，禁止安装。 */
@@ -426,7 +437,16 @@ async function verifyInstalledAndRollback(key: string, name: string, profile: st
       break
     } catch { /* 下一个候选 */ }
   }
-  if (ok) return { code: 0, output }
+  if (ok) {
+    let hotMount = ''
+    let hotMountRestart = false
+    try {
+      const hm = await hotMountBundle(depKey, profile)
+      hotMount = hm.note
+      hotMountRestart = hm.restart ?? false
+    } catch { /* 热挂载失败不影响安装结果 */ }
+    return { code: 0, output, hotMount, hotMountRestart }
+  }
   const probe = candidates.map((c) => `${c}:${(() => { try { readFileSync(join(profileDir(profile), 'node_modules', c ?? '', 'package.json'), 'utf8'); return 'ok' } catch { return 'missing' } })()}`).join(', ')
   await uninstallPlugin(depKey, profile, env)
   return { code: -1, output: `${output}\n---\n安装产物校验失败：${name} 未正确安装到 profile（候选检查: ${probe}），已自动回滚。` }
@@ -469,6 +489,32 @@ async function npmPackageExists(name: string): Promise<string | null> {
     }
   }
   return null
+}
+
+/** 探测 GitHub 仓库中的 dsh 子包（monorepo），返回子包相对路径（如 packages/foo）。 */
+async function probeMonorepoSubpackage(fullName: string): Promise<string | null> {
+  try {
+    const res = await fetch(`https://data.jsdelivr.com/v1/packages/gh/${fullName}@main?structure=flat`, {
+      signal: AbortSignal.timeout(15000),
+    })
+    if (!res.ok) return null
+    const doc = await res.json() as { files?: Array<{ name: string }> }
+    const files = doc.files?.map((f) => f.name) ?? []
+    const candidates = files
+      .filter((f) => /^\/[^/]+\/package\.json$/.test(f) || /^\/packages\/[^/]+\/package\.json$/.test(f))
+      .filter((f) => f !== '/package.json')
+    for (const f of candidates) {
+      try {
+        const pkgRes = await fetch(`https://cdn.jsdelivr.net/gh/${fullName}@main${f}`, { signal: AbortSignal.timeout(10000) })
+        if (!pkgRes.ok) continue
+        const pkg = await pkgRes.json() as { dsh?: unknown; cordis?: unknown }
+        if (pkg.dsh || pkg.cordis) return f.replace(/\/package\.json$/, '').replace(/^\//, '')
+      } catch { /* 下一个候选 */ }
+    }
+    return null
+  } catch {
+    return null
+  }
 }
 
 /** 安装/更新插件（npm 失败自动回退 GitHub 源）。source: npm 包名或 github:owner/repo。 */
@@ -552,6 +598,18 @@ export async function installPluginSmart(source: string, cfg: CoreConfig, profil
     finishProgress(verified.code === 0, verified.code === 0 ? 'GitHub 源安装完成' : '安装失败')
     return { ...verified, fallback: true, usedSource: gitSource }
   }
+  // monorepo 探测：根目录没有 bundle 时，尝试 packages/<name> 等子包
+  const sub = await probeMonorepoSubpackage(full)
+  if (sub) {
+    setProgressStage(`检测到 monorepo，尝试子包 ${sub}…`, s)
+    const third = await installPlugin(`github:${full}#main&path=/${sub}`, profile, env)
+    if (third.code === 0) {
+      const key3 = parseInstalledKey(third.output) ?? s
+      const verified3 = await verifyInstalledAndRollback(key3, name, profile, third.output, env)
+      finishProgress(verified3.code === 0, verified3.code === 0 ? '子包安装完成' : '子包安装失败')
+      return { ...verified3, fallback: true, usedSource: `github:${full}#main&path=/${sub}` }
+    }
+  }
   const prepareFailed = /ERR_PNPM_PREPARE_PACKAGE|prepare\s*Failed|Failed to prepare/i.test(second.output)
   finishProgress(false, '安装失败')
   return { code: -1, output: `${npmName && npmOut ? `npm 安装失败：${npmOut.output.slice(-800)}` : `npm 上不存在 ${s}`}\n---\n[GitHub 回退失败]\n${second.output}${prepareFailed ? '\n\n提示：该仓库需要源码构建（prepare），但构建脚本在上游仓库即失败（常见为 tsdown/unrun 依赖缺失）。可先确认 npm 上是否有同名小写包，或联系插件作者修复构建。' : ''}` }
@@ -630,12 +688,14 @@ export async function uninstallPlugin(id: string, profile = 'web', env?: NodeJS.
     const { env: mirrorEnv } = await mirrorEnvFor(probeRepo)
     res = await runDsh(['plugin', '--profile', profile, 'remove', rawId], 300000, mirrorEnv)
   }
+  let wasBundle = false
   try {
     const pkgPath = join(dir, 'package.json')
     const pkg = JSON.parse(await readFile(pkgPath, 'utf8'))
     const bundles: string[] = pkg.dsh?.profile?.bundles ?? []
     const bundleHit = bundles.includes(rawId) || bundles.some((b) => normalizeInstalledId(b) === id)
     if (bundleHit) {
+      wasBundle = true
       pkg.dsh.profile.bundles = bundles.filter((b) => normalizeInstalledId(b) !== id)
       if (pkg.dependencies?.[rawId]) delete pkg.dependencies[rawId]
       await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
@@ -645,6 +705,9 @@ export async function uninstallPlugin(id: string, profile = 'web', env?: NodeJS.
     }
   } catch { /* 清理失败不影响主结果 */ }
   finishProgress(res.code === 0, res.code === 0 ? '卸载完成' : '卸载失败（package.json 已尽力清理）')
+  if (res.code === 0 && wasBundle) {
+    return { ...res, hotMountRestart: true, hotMount: 'bundle 插件：将自动重启服务加载' }
+  }
   return res
 }
 
@@ -652,12 +715,24 @@ export interface CatalogView {
   meta: { generatedAt?: string; total?: number }
   plugins: RegistryPlugin[]
   installed: string[]
+  /** 已安装但不在目录中的依赖键（如未收录的插件）。 */
+  installedOther: string[]
   categories: Array<{ label: string; count: number }>
 }
 
 /** github: 源安装会被 pnpm 重命名为 @dsh-external/<name>，匹配时归一化。 */
 export function normalizeInstalledId(id: string): string {
   return id.replace(/^@dsh-external\//, '')
+}
+
+/** 已知依赖键 → 目录名的别名表（仓库名与发布名不一致的情况）。 */
+const INSTALL_ALIASES: Record<string, string> = {
+  '@linxin666/dsh-web-ui-all': 'dsh-web-ui',
+  '@linxin666/dsh-skins': 'dsh-web-ui',
+  '@linxin666/dsh-ssh': 'dsh-ssh',
+  '@linxin666/dsh-pet': 'dsh-pet',
+  '@liustack/modlens': 'modlens',
+  '@zseven-w/dsh-openpencil': 'dsh-openpencil',
 }
 
 //#region 安装进度追踪（单例，web API 轮询读取）
@@ -707,14 +782,33 @@ export function resetProgress(): void {
 export async function buildCatalogView(cfg: CoreConfig): Promise<CatalogView> {
   const doc = await fetchCatalog(cfg)
   const installedRaw = await readInstalled(cfg.profileName ?? 'web')
-  const byName = new Map(doc.plugins.map((p) => [p.name.toLowerCase(), p]))
-  const installed = installedRaw
-    .map((i) => {
-      const norm = normalizeInstalledId(i.id)
-      const hit = byName.get(norm.toLowerCase())
-      return hit ? hit.name : i.id
-    })
-    .filter((id) => id !== 'dsh-workshop')
+  const byName = new Map<string, { name: string }>()
+  for (const p of doc.plugins) {
+    if (p.excluded) continue
+    byName.set(p.name.toLowerCase(), p)
+    byName.set(p.fullName.toLowerCase(), p)
+    const seg = p.name.split('/').pop() ?? ''
+    byName.set(seg.toLowerCase(), p)
+  }
+  const matchPlugin = (key: string): { name: string } | undefined => {
+    const norm = normalizeInstalledId(key)
+    const alias = INSTALL_ALIASES[key] ?? INSTALL_ALIASES[norm]
+    if (alias) {
+      const hit = doc.plugins.find((p) => !p.excluded && p.name.toLowerCase() === alias.toLowerCase())
+      if (hit) return hit
+    }
+    return byName.get(norm.toLowerCase())
+      ?? byName.get(key.toLowerCase())
+      ?? byName.get((key.split('/').pop() ?? '').toLowerCase())
+  }
+  const installed: string[] = []
+  const installedOther: string[] = []
+  for (const entry of installedRaw) {
+    if (entry.id === 'dsh-workshop') continue
+    const hit = matchPlugin(entry.id)
+    if (hit && hit.name !== 'dsh-workshop') installed.push(hit.name)
+    else installedOther.push(entry.id)
+  }
   const plugins = doc.plugins
     .filter((p) => !CORE_REPO_BLOCKLIST.has(p.fullName) && !WEB_PROFILE_BLOCKLIST.has(p.name) && p.name !== 'deepseek-harness' && p.name !== 'dsh-root')
     .map((p): EnrichedPlugin => {
@@ -729,7 +823,94 @@ export async function buildCatalogView(cfg: CoreConfig): Promise<CatalogView> {
     meta: doc.meta,
     plugins,
     installed,
+    installedOther,
     categories: categoryCounts(plugins.filter((p) => !p.excluded)),
+  }
+}
+
+/** 从 bundle patch 原文中提取顶层 `- insert:` 块（保持原始 YAML 文本，含 !!js 表达式）。 */
+function extractInsertBlocks(patch: string): string[] {
+  const blocks: string[] = []
+  const lines = patch.split('\n')
+  let current: string[] | null = null
+  for (const line of lines) {
+    if (/^- insert:\s*$/.test(line)) {
+      if (current) blocks.push(current.join('\n'))
+      current = [line]
+    } else if (current) {
+      if (/^\S/.test(line) && !line.startsWith('- insert:')) {
+        blocks.push(current.join('\n'))
+        current = null
+      } else {
+        current.push(line)
+      }
+    }
+  }
+  if (current) blocks.push(current.join('\n'))
+  return blocks
+}
+
+/**
+ * 安装后热挂载：把已安装 bundle 的 insert 行写入 profile cordis.patch.yml，
+ * 借助配置 HMR 实时挂载（免重启）。返回说明文案。
+ */
+export async function hotMountBundle(depKey: string, profile: string): Promise<{ ok: boolean; note: string; restart?: boolean }> {
+  try {
+    const pkgDir = join(profileDir(profile), 'node_modules', depKey)
+    let pkgJson = ''
+    try {
+      pkgJson = await readFile(join(pkgDir, 'package.json'), 'utf8')
+    } catch {
+      return { ok: true, note: '包未就绪' }
+    }
+    const pkg = JSON.parse(pkgJson) as { dsh?: { bundle?: unknown } }
+    // bundle 插件由 bundle 层在启动时统一挂载；热挂载 insert 行会与 bundle 层重复，
+    // 且客户端 manifest 在启动时扫描——需要重启服务才能完整加载（含 UI）。
+    if (pkg.dsh?.bundle) {
+      return { ok: true, note: 'bundle 插件：将自动重启服务加载', restart: true }
+    }
+    let patch = ''
+    try {
+      patch = await readFile(join(pkgDir, 'cordis.patch.yml'), 'utf8')
+    } catch {
+      return { ok: true, note: '纯 cordis 插件，无需热挂载' }
+    }
+    const blocks = extractInsertBlocks(patch)
+    if (blocks.length === 0) return { ok: true, note: '无 insert 行，无需热挂载' }
+
+    const profilePatchPath = join(profileDir(profile), 'cordis.patch.yml')
+    let profilePatch = ''
+    try {
+      profilePatch = await readFile(profilePatchPath, 'utf8')
+    } catch { /* 首次写入 */ }
+
+    const existingIds = new Set<string>()
+    for (const m of profilePatch.matchAll(/^\s*- id:\s*([^\s]+)/gm)) {
+      const id = m[1]
+      if (id) existingIds.add(id)
+    }
+
+    const fresh: string[] = []
+    for (const block of blocks) {
+      const idMatch = block.match(/^\s*- id:\s*([^\s]+)/m)
+      if (!idMatch) continue
+      if (existingIds.has(idMatch[1]!)) continue
+      fresh.push(block)
+      existingIds.add(idMatch[1]!)
+    }
+    if (fresh.length === 0) return { ok: true, note: 'insert 行已挂载' }
+
+    const root = profilePatch.trim().length === 0 || /^\[\]\s*$/.test(profilePatch.trim())
+    let next: string
+    if (root) {
+      next = fresh.join('\n\n') + '\n'
+    } else {
+      next = profilePatch.replace(/\s*$/, '') + '\n\n' + fresh.join('\n\n') + '\n'
+    }
+    await writeFile(profilePatchPath, next, 'utf8')
+    return { ok: true, note: `已热挂载 ${fresh.length} 行（配置 HMR 实时生效，免重启）` }
+  } catch (e) {
+    return { ok: false, note: `热挂载失败：${String(e)}（可重启 dsh web 生效）` }
   }
 }
 

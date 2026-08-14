@@ -10,10 +10,11 @@ export interface WorkshopApi {
     meta: { generatedAt?: string; total?: number }
     plugins: Plugin[]
     installed: string[]
+    installedOther?: string[]
     categories: Array<{ label: string; count: number }>
   }>
-  install(source: string): Promise<{ ok: boolean; output: string; fallback?: boolean; usedSource?: string | null }>
-  uninstall(id: string): Promise<{ ok: boolean; output: string }>
+  install(source: string): Promise<{ ok: boolean; output: string; fallback?: boolean; usedSource?: string | null; hotMount?: string | null; restarting?: boolean }>
+  uninstall(id: string): Promise<{ ok: boolean; output: string; restarting?: boolean; hotMount?: string | null }>
   refresh(): Promise<{ ok: boolean; total?: number }>
   progress(): Promise<{ active: boolean; source: string; stage: string; lines: string[]; ok: boolean }>
   mirror(): Promise<{ name: string; base: string; latencyMs: number | null; ok: boolean }>
@@ -66,6 +67,7 @@ interface Catalog {
   meta: { generatedAt?: string; total?: number }
   plugins: Plugin[]
   installed: string[]
+  installedOther?: string[]
   categories: Array<{ label: string; count: number }>
 }
 
@@ -78,10 +80,41 @@ interface Toast {
 const SORTS = [
   { key: 'score', label: '综合分' },
   { key: 'stars', label: '★ 星标' },
+  { key: 'hot30', label: '近30天热门' },
+  { key: 'hot7', label: '近7天热门' },
   { key: 'updated', label: '最近更新' },
   { key: 'created', label: '最新发布' },
   { key: 'name', label: '名称 A-Z' },
 ] as const
+
+/** 中文关键词 → 英文检索词映射（搜索时自动补充英文关键词）。 */
+const ZH_EN_MAP: Array<[string, string]> = [
+  ['通知', 'notification'], ['提醒', 'notification'], ['微信', 'wechat'], ['电报', 'telegram'],
+  ['记忆', 'memory'], ['会话', 'session'], ['分享', 'share'], ['聊天', 'chat'],
+  ['皮肤', 'skin'], ['主题', 'theme'], ['侧边栏', 'sidebar'], ['面板', 'panel'],
+  ['终端', 'terminal'], ['tui', 'tui'], ['界面', 'ui'], ['美化', 'ui'],
+  ['游戏', 'game'], ['宠物', 'pet'], ['表情', 'emoji'], ['贴纸', 'sticker'],
+  ['搜索', 'search'], ['浏览器', 'browser'], ['工具', 'tool'], ['工作流', 'workflow'],
+  ['自动化', 'automation'], ['定时', 'schedule'], ['定时任务', 'cron'], ['循环', 'loop'],
+  ['导出', 'export'], ['导入', 'import'], ['报告', 'report'], ['数据库', 'sql'],
+  ['图片', 'image'], ['视频', 'video'], ['下载', 'download'], ['渗透', 'pentest'],
+  ['审计', 'audit'], ['安全', 'security'], ['监控', 'monitor'], ['同步', 'sync'],
+  ['备份', 'backup'], ['文档', 'doc'], ['表格', 'excel'], ['代码', 'code'],
+  ['逆向', 'reverse'], ['漏洞', 'vuln'], ['抓包', 'proxy'], ['翻译', 'translate'],
+  ['语音', 'voice'], ['音色', 'voice'], ['git', 'git'], ['终端', 'bash'],
+  ['快捷', 'shortcut'], ['命令', 'command'], ['提示词', 'prompt'], ['模型', 'model'],
+  ['令牌', 'token'], ['统计', 'stats'], ['排行', 'rank'], ['推荐', 'recommend'],
+]
+
+/** 展开搜索词：原始词 + 中英映射补充词。 */
+function expandQuery(q: string): string[] {
+  const terms = [q]
+  for (const [zh, en] of ZH_EN_MAP) {
+    if (q.includes(zh) && !terms.includes(en)) terms.push(en)
+    if (q.includes(en) && !terms.includes(zh)) terms.push(zh)
+  }
+  return terms
+}
 
 const PALETTE = ['#66c0f4', '#a4d007', '#f5c518', '#e56c6c', '#b48fe2', '#5bc8af', '#f08c5a', '#8ab8ff']
 
@@ -290,6 +323,7 @@ const CSS = `
 }
 @keyframes dsw2spin { to { transform: rotate(360deg); } }
 .dsw2-foot { font-size: 11.5px; color: var(--dsw2-muted); }
+.dsw2-panel-other { display: flex; flex-direction: column; gap: 0; margin-top: 4px; }
 .dsw2-progress {
   position: sticky; bottom: 0;
   display: flex; flex-direction: column; gap: 6px;
@@ -427,15 +461,34 @@ export function WorkshopTab(props: WorkshopApi): JSX.Element {
     if (category !== '全部') list = list.filter((p) => categorize(p) === category)
     const q = query.trim().toLowerCase()
     if (q) {
-      list = list.filter((p) =>
-        `${p.fullName} ${p.name} ${p.owner} ${p.description ?? ''} ${p.descZh ?? ''} ${categorize(p)}`.toLowerCase().includes(q))
+      const terms = expandQuery(q)
+      list = list.filter((p) => {
+        const hay = `${p.fullName} ${p.name} ${p.owner} ${p.description ?? ''} ${p.descZh ?? ''} ${categorize(p)}`.toLowerCase()
+        return terms.some((t) => hay.includes(t))
+      })
     }
+    const hot30 = Date.now() - 30 * 24 * 3600 * 1000
+    const hot7 = Date.now() - 7 * 24 * 3600 * 1000
     const sorters: Record<string, (a: Plugin, b: Plugin) => number> = {
       score: (a, b) => (b.score ?? 0) - (a.score ?? 0),
       stars: (a, b) => (b.stars ?? 0) - (a.stars ?? 0),
       updated: (a, b) => (b.pushedAt ?? '').localeCompare(a.pushedAt ?? ''),
       created: (a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''),
       name: (a, b) => a.name.localeCompare(b.name),
+      hot30: (a, b) => {
+        const an = new Date(a.pushedAt ?? '').getTime()
+        const bn = new Date(b.pushedAt ?? '').getTime()
+        const av = an >= hot30 ? (a.stars ?? 0) : -1
+        const bv = bn >= hot30 ? (b.stars ?? 0) : -1
+        return bv - av
+      },
+      hot7: (a, b) => {
+        const an = new Date(a.pushedAt ?? '').getTime()
+        const bn = new Date(b.pushedAt ?? '').getTime()
+        const av = an >= hot7 ? (a.stars ?? 0) : -1
+        const bv = bn >= hot7 ? (b.stars ?? 0) : -1
+        return bv - av
+      },
     }
     return [...list].sort(sorters[sort])
   }, [cat, query, category, sort, view])
@@ -449,15 +502,21 @@ export function WorkshopTab(props: WorkshopApi): JSX.Element {
   )
 
   const installedSet = useMemo(() => new Set(cat?.installed ?? []), [cat])
+  const installedTotal = (cat?.installed.length ?? 0) + (cat?.installedOther?.length ?? 0)
 
   const doInstall = async (plugin: Plugin, source?: string) => {
     setBusy(plugin.name)
     try {
       const r = await api.install(source ?? plugin.name)
       if (r.ok) {
+        if (r.restarting) {
+          pushToast('ok', `已安装 ${plugin.name}\n服务自动重启中（约 10 秒），页面将自动刷新…`)
+          setTimeout(() => window.location.reload(), 10000)
+          return
+        }
         pushToast('ok', r.fallback
-          ? `已安装 ${plugin.name}\n自动回退 GitHub 源：${r.usedSource}\n重启 dsh web 后生效`
-          : `已安装 ${plugin.name}\n重启 dsh web 后生效`)
+          ? `已安装 ${plugin.name}\n自动回退 GitHub 源：${r.usedSource}\n${r.hotMount ?? '重启 dsh web 后生效'}`
+          : `已安装 ${plugin.name}\n${r.hotMount ?? '重启 dsh web 后生效'}`)
         await load()
       } else {
         const tail = r.output.slice(-260)
@@ -475,7 +534,12 @@ export function WorkshopTab(props: WorkshopApi): JSX.Element {
     try {
       const r = await api.uninstall(plugin.name)
       if (r.ok) {
-        pushToast('ok', `已卸载 ${plugin.name}\n重启 dsh web 后完全生效`)
+        if (r.restarting) {
+          pushToast('ok', `已卸载 ${plugin.name}\n服务自动重启中（约 10 秒），页面将自动刷新…`)
+          setTimeout(() => window.location.reload(), 10000)
+          return
+        }
+        pushToast('ok', `已卸载 ${plugin.name}\n${r.hotMount ?? '重启 dsh web 后完全生效'}`)
         await load()
       } else {
         pushToast('err', `卸载失败：${r.output.slice(-300)}`)
@@ -594,7 +658,7 @@ export function WorkshopTab(props: WorkshopApi): JSX.Element {
             onClick={() => setView('installed')}
           >
             <span>已安装</span>
-            <span className="n">{installedSet.size}</span>
+            <span className="n">{installedTotal}</span>
           </button>
         </div>
 
@@ -619,6 +683,56 @@ export function WorkshopTab(props: WorkshopApi): JSX.Element {
             </div>
           ) : (
             <div className="dsw2-grid">{pageRows.map(renderCard)}</div>
+          )}
+
+          {view === 'installed' && (cat.installedOther?.length ?? 0) > 0 && (
+            <div className="dsw2-panel-other">
+              <div className="dsw2-foot" style={{ marginBottom: 6 }}>
+                其他已安装（不在目录中，共 {cat.installedOther.length} 个）：
+              </div>
+              <div className="dsw2-grid">
+                {cat.installedOther.map((key) => (
+                  <div key={key} className="dsw2-card" style={{ cursor: 'default' }}>
+                    <div className="dsw2-card-top">
+                      <Avatar name={key} />
+                      <div className="dsw2-card-name">
+                        <span className="nm" title={key}>{key}</span>
+                        <span className="ow">未收录于目录</span>
+                      </div>
+                    </div>
+                    <div className="dsw2-card-tags">
+                      <span className="dsw2-tag lang">手动/其他来源</span>
+                    </div>
+                    <div className="dsw2-card-bottom">
+                      <button
+                        className="dsw2-btn red small"
+                        style={{ marginLeft: 'auto' }}
+                        disabled={busy === key}
+                        onClick={() => void (async () => {
+                          setBusy(key)
+                          try {
+                            const r = await api.uninstall(key)
+                            if (r.restarting) {
+                              pushToast('ok', `已卸载 ${key}\n服务自动重启中（约 10 秒），页面将自动刷新…`)
+                              setTimeout(() => window.location.reload(), 10000)
+                              return
+                            }
+                            pushToast(r.ok ? 'ok' : 'err', r.ok ? `已卸载 ${key}` : `卸载失败：${r.output.slice(-300)}`)
+                            await load()
+                          } catch (e) {
+                            pushToast('err', `卸载出错：${String(e)}`)
+                          } finally {
+                            setBusy(null)
+                          }
+                        })()}
+                      >
+                        {busy === key ? <span className="dsw2-spinner" /> : '卸载'}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           )}
 
           {totalPages > 1 && (
@@ -747,7 +861,7 @@ function buildApi(): WorkshopApi {
         body: JSON.stringify({ source }),
       })
       const body = await res.json().catch(() => ({ ok: false, output: `HTTP ${res.status}` }))
-      return { ok: !!body.ok, output: String(body.output ?? body.error ?? ''), fallback: !!body.fallback, usedSource: body.usedSource ?? null }
+      return { ok: !!body.ok, output: String(body.output ?? body.error ?? ''), fallback: !!body.fallback, usedSource: body.usedSource ?? null, hotMount: body.hotMount ?? null, restarting: !!body.restarting }
     },
     uninstall: async (id) => {
       const res = await fetch('/dsh-workshop/uninstall', {
@@ -756,7 +870,7 @@ function buildApi(): WorkshopApi {
         body: JSON.stringify({ id }),
       })
       const body = await res.json().catch(() => ({ ok: false, output: `HTTP ${res.status}` }))
-      return { ok: !!body.ok, output: String(body.output ?? body.error ?? '') }
+      return { ok: !!body.ok, output: String(body.output ?? body.error ?? ''), restarting: !!body.restarting, hotMount: body.hotMount ?? null }
     },
     refresh: async () => {
       const res = await fetch('/dsh-workshop/refresh', { method: 'POST' })

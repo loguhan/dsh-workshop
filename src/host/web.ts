@@ -9,6 +9,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { spawn } from 'node:child_process'
+import { dirname, join } from 'node:path'
 import {
   type CoreConfig,
   buildCatalogView,
@@ -100,7 +102,7 @@ export function apply(ctx: Context, config: Config): void {
     }), `dsh-workshop: ${method} ${path}`)
   }
 
-  /** 带同源校验的 POST 路由封装。 */
+/** 带同源校验的 POST 路由封装。 */
   const guardedRoute = (method: string, path: string, handler: (req: IncomingMessage, res: ServerResponse) => void) => {
     ctx.effect(() => ctx.webServer.register({
       kind: 'exact',
@@ -112,6 +114,37 @@ export function apply(ctx: Context, config: Config): void {
         handler(req, res)
       },
     }), `dsh-workshop: ${method} ${path} (guarded)`)
+  }
+
+  let restartScheduled = false
+
+  /**
+   * 调度服务自动重启：bundle 插件的客户端 manifest 在启动时扫描，
+   * 安装/卸载后必须重启才能完整加载（含 UI）。
+   * 方案：spawn 独立 node 引导进程（无 shell 字符串拼接），延迟 5s 后
+   * 直接以 npx-cli.js 启动新服务（fd 写日志，完全脱离本进程树）；
+   * 本进程 4s 后自行退出让出 3080 端口。
+   */
+  const scheduleRestart = (): void => {
+    if (restartScheduled) return
+    restartScheduled = true
+    const cwd = process.cwd()
+    const logPath = join(cwd, 'dsh-web.log')
+    const npxCli = join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npx-cli.js')
+    const booterCode =
+      "const {spawn}=require('node:child_process');const {openSync}=require('node:fs');" +
+      `setTimeout(()=>{` +
+      `const out=openSync(${JSON.stringify(logPath)},'a');` +
+      `const c=spawn(process.execPath,[${JSON.stringify(npxCli)},'-y','@deepseek-ai/dsh','web'],` +
+      `{cwd:${JSON.stringify(cwd)},stdio:['ignore',out,out],detached:true,windowsHide:true});` +
+      `c.unref();},5000);`
+    const booter = spawn(process.execPath, ['-e', booterCode], {
+      stdio: 'ignore',
+      detached: true,
+      windowsHide: true,
+    })
+    booter.unref()
+    setTimeout(() => process.exit(0), 4000)
   }
 
   route('GET', '/dsh-workshop/catalog', async (_req, res) => {
@@ -156,12 +189,16 @@ export function apply(ctx: Context, config: Config): void {
       if (!source) { send(res, 400, { error: '缺少 source' }); return }
       resetProgress()
       const result = await serial(() => installPluginSmart(source, cfg, profile))
+      const needsRestart = result.code === 0 && result.hotMountRestart
+      if (needsRestart) scheduleRestart()
       send(res, 200, {
         ok: result.code === 0,
         code: result.code,
         output: result.output.slice(-4000),
         fallback: result.fallback ?? false,
         usedSource: result.usedSource ?? null,
+        hotMount: result.hotMount ?? null,
+        restarting: needsRestart,
       })
     } catch (e) {
       send(res, 500, { error: String(e) })
@@ -175,7 +212,9 @@ export function apply(ctx: Context, config: Config): void {
       if (!id) { send(res, 400, { error: '缺少 id' }); return }
       resetProgress()
       const result = await serial(() => uninstallPlugin(id, profile))
-      send(res, 200, { ok: result.code === 0, code: result.code, output: result.output.slice(-4000) })
+      const needsRestart = result.code === 0 && result.hotMountRestart
+      if (needsRestart) scheduleRestart()
+      send(res, 200, { ok: result.code === 0, code: result.code, output: result.output.slice(-4000), restarting: needsRestart })
     } catch (e) {
       send(res, 500, { error: String(e) })
     }
