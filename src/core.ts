@@ -3,6 +3,7 @@
  * 被 host 工具半与 web API 半共同使用（tsdown 分别内联）。
  */
 import { spawn } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
@@ -395,23 +396,27 @@ function parseInstalledKey(output: string): string | null {
   return last ?? null
 }
 
-/** 按目录名解析 profile 中实际的依赖键（含 @dsh-external/ 前缀归一化）。 */
+/** 按目录名解析 profile 中实际的依赖键（兼容 @dsh-external/ 前缀与任意 scope 键名）。 */
 async function resolveDependencyKey(name: string, profile: string): Promise<string | null> {
   try {
     const pkg = JSON.parse(await readFile(join(profileDir(profile), 'package.json'), 'utf8')) as {
       dependencies?: Record<string, string>
     }
-    const hit = Object.keys(pkg.dependencies ?? {}).find(
-      (k) => k === name || normalizeInstalledId(k) === name || k === `@dsh-external/${name}`)
+    const hit = Object.keys(pkg.dependencies ?? {}).find((k) => {
+      if (k.toLowerCase() === name.toLowerCase() || k === `@dsh-external/${name}`) return true
+      const seg = k.split('/').pop() ?? ''
+      return seg.toLowerCase() === name.toLowerCase()
+    })
     return hit ?? null
   } catch {
     return null
   }
 }
 
-/** 校验依赖键对应的包目录存在且可解析，否则自动回滚。 */
+/** 校验依赖键对应的包目录存在且可解析，否则自动回滚。优先按 package.json 依赖键匹配。 */
 async function verifyInstalledAndRollback(key: string, name: string, profile: string, output: string, env?: NodeJS.ProcessEnv): Promise<RunResult> {
-  const candidates = [key, name, `@dsh-external/${name}`]
+  const depKey = (await resolveDependencyKey(name, profile)) ?? key
+  const candidates = [depKey, key, name, `@dsh-external/${name}`]
   let ok = false
   for (const cand of candidates) {
     if (!cand) continue
@@ -422,9 +427,9 @@ async function verifyInstalledAndRollback(key: string, name: string, profile: st
     } catch { /* 下一个候选 */ }
   }
   if (ok) return { code: 0, output }
-  const depKey = await resolveDependencyKey(name, profile) ?? key
+  const probe = candidates.map((c) => `${c}:${(() => { try { readFileSync(join(profileDir(profile), 'node_modules', c ?? '', 'package.json'), 'utf8'); return 'ok' } catch { return 'missing' } })()}`).join(', ')
   await uninstallPlugin(depKey, profile, env)
-  return { code: -1, output: `${output}\n---\n安装产物校验失败：${name} 未正确安装到 profile，已自动回滚。` }
+  return { code: -1, output: `${output}\n---\n安装产物校验失败：${name} 未正确安装到 profile（候选检查: ${probe}），已自动回滚。` }
 }
 
 /** git 源插件构建被 pnpm 阻止时，自动写入 allowBuilds 并重装一次。 */

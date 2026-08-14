@@ -61,7 +61,8 @@
     "watch": "tsdown --watch",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "tsdown",
-    "prepare": "tsdown"
+    "prepare": "tsdown",
+    "deploy": "node scripts/deploy.mjs"
   },
   "files": [
     "lib/",
